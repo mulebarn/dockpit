@@ -523,7 +523,7 @@ def test_compose_groups_collapse_and_use_project_update_commands():
     ), patch.object(app_module.subprocess, "run", side_effect=lambda command, **kwargs: calls.append(command)):
         assert app._do_compose_update(web, app._compose_context(web.attrs))
     assert calls[0][-1] == "pull"
-    assert calls[1][-2:] == ["up", "-d"]
+    assert calls[1][-3:] == ["up", "--force-recreate", "-d"]
     assert calls[2][-3:] == ["image", "prune", "-f"]
     assert web.id not in app._updating
 

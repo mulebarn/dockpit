@@ -13,6 +13,7 @@ A terminal user interface for managing Docker containers — vintage retro palet
 - Automatic update detection via registry digest comparison (`UPDATE AVAILABLE` = update available), re-checked on scan and every 60s
 - Attention Mode (`!`) narrows the table to stopped, unhealthy, update-ready, failed, or high-load containers
 - Configurable polling intervals via `DOCKPIT_STATS_INTERVAL` (default: 2s) and `DOCKPIT_REGISTRY_INTERVAL` (default: 60s), plus image-result caching via `DOCKPIT_REGISTRY_CACHE_TTL` (default: 15m)
+- Set `DOCKPIT_LOG_LEVEL=quiet` to keep only warnings/errors in the Recent Actions feed; the default `info` level preserves normal operational messages
 - Update in place: pull latest image → stop → remove → recreate with saved env, ports, volumes, restart policy, and network mode
 - Update-all applies pending updates to every flagged container
 - Compose-managed projects are grouped by `com.docker.compose.project`; updating one service updates the project with `docker compose pull`, `docker compose up -d`, then `docker image prune -f`
@@ -85,4 +86,10 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 PYTHONPATH=. python tests/test_app.py
+```
+
+Pytest discovery is also supported, including the async Textual tests:
+
+```bash
+python -m pytest -q
 ```

@@ -7,6 +7,7 @@ import subprocess
 import threading
 import time
 from datetime import datetime, timezone
+from typing import Any
 
 import docker
 import docker.errors
@@ -37,6 +38,12 @@ DEFAULT_STATS_INTERVAL = 2.0
 DEFAULT_REGISTRY_INTERVAL = 60.0
 DEFAULT_REGISTRY_CACHE_TTL = 900.0
 MAX_REGISTRY_BACKOFF = 1800.0
+DOCKER_CLIENT_TIMEOUT = 30
+CONTAINER_STOP_TIMEOUT = 15
+REGISTRY_WARNING_INTERVAL = 60.0
+REGISTRY_INITIAL_BACKOFF = 60.0
+HIGH_RESOURCE_THRESHOLD = 80.0
+DEFAULT_LOG_LEVEL = "info"
 
 STATUS_DISPLAY = {
     "running": ("\u25cf Running", GRUVBOX_GREEN),
@@ -254,10 +261,11 @@ class DockerTUI(App):
         )
         self._registry_cache: dict[str, tuple[float, str]] = {}
         self._registry_cooldown_until = 0.0
-        self._registry_backoff = 60.0
+        self._registry_backoff = REGISTRY_INITIAL_BACKOFF
         self._registry_status = ""
         self._registry_notice_at = 0.0
         self._groups_expanded = True
+        self._log_level = os.environ.get("DOCKPIT_LOG_LEVEL", DEFAULT_LOG_LEVEL).lower()
 
     @staticmethod
     def _read_interval(name: str, default: float) -> float:
@@ -325,7 +333,7 @@ class DockerTUI(App):
         self._configure_semantic_columns()
         self.push_log("Welcome to DOCKPIT.", f"bold {GRUVBOX_YELLOW}")
         try:
-            self.client = docker.from_env(timeout=30)
+            self.client = docker.from_env(timeout=DOCKER_CLIENT_TIMEOUT)
             version = (self.client.version() or {}).get("Version", "?")
             self._docker_state = "connected"
         except Exception as exc:
@@ -372,6 +380,8 @@ class DockerTUI(App):
     def push_log(self, message: str, style: str = "") -> None:
         if self._quitting:
             return
+        if self._log_level in {"quiet", "error"} and not self._is_priority_log(style):
+            return
         timestamp = datetime.now().strftime("%H:%M:%S")
         self._log_history.append((message, style))
         self._recent_actions.append((timestamp, message, style))
@@ -385,6 +395,10 @@ class DockerTUI(App):
             self._write_log(message, style, timestamp)
         else:
             self.call_from_thread(self._write_log, message, style, timestamp)
+
+    @staticmethod
+    def _is_priority_log(style: str) -> bool:
+        return GRUVBOX_RED in style or GRUVBOX_YELLOW in style
 
     def _write_log(self, message: str, style: str = "", timestamp: str | None = None) -> None:
         if self._log_matches_filter(message):
@@ -421,7 +435,7 @@ class DockerTUI(App):
             return
         if self.client is None:
             try:
-                self.client = docker.from_env(timeout=30)
+                self.client = docker.from_env(timeout=DOCKER_CLIENT_TIMEOUT)
                 version = (self.client.version() or {}).get("Version", "?")
                 self._docker_state = "connected"
                 self.push_log(f"Connected to Docker daemon (API {version}).", f"bold {GRUVBOX_GREEN}")
@@ -547,11 +561,11 @@ class DockerTUI(App):
         return self._filter_text in haystack
 
     @staticmethod
-    def _compose_group(container) -> str | None:
+    def _compose_group(container: Any) -> str | None:
         labels = ((container.attrs.get("Config") or {}).get("Labels") or {})
         return labels.get("com.docker.compose.project")
 
-    def _collapsed_group_containers(self, containers: list) -> list:
+    def _collapsed_group_containers(self, containers: list[Any]) -> list[Any]:
         representatives = []
         seen = set()
         for container in containers:
@@ -563,7 +577,7 @@ class DockerTUI(App):
         return representatives
 
     @staticmethod
-    def _compose_context(attrs: dict) -> dict | None:
+    def _compose_context(attrs: dict[str, Any]) -> dict[str, Any] | None:
         labels = ((attrs.get("Config") or {}).get("Labels") or {})
         project = labels.get("com.docker.compose.project")
         workdir = labels.get("com.docker.compose.project.working_dir")
@@ -575,7 +589,7 @@ class DockerTUI(App):
             return None
         return {"project": project, "workdir": workdir, "files": files}
 
-    def _needs_attention(self, container) -> bool:
+    def _needs_attention(self, container: Any) -> bool:
         status = container.status or ""
         health = ((container.attrs.get("State") or {}).get("Health") or {}).get("Status")
         cpu, mem = self._stats.get(container.id) or (None, None)
@@ -587,8 +601,8 @@ class DockerTUI(App):
             or health == "unhealthy"
             or self._update_status.get(container.id) == "update"
             or recent_failure
-            or (cpu is not None and cpu >= 80)
-            or (mem is not None and mem >= 80)
+            or (cpu is not None and cpu >= HIGH_RESOURCE_THRESHOLD)
+            or (mem is not None and mem >= HIGH_RESOURCE_THRESHOLD)
         )
 
     def _add_row(self, container) -> None:
@@ -713,7 +727,7 @@ class DockerTUI(App):
             if not self._quitting:
                 self.call_from_thread(self._apply_update_status, results, generation)
 
-    def _check_update(self, container) -> str:
+    def _check_update(self, container: Any) -> str:
         if self.client is None:
             return "unknown"
         try:
@@ -766,7 +780,7 @@ class DockerTUI(App):
     def _cache_registry_result(self, ref: str, state: str) -> str:
         self._registry_cache[ref] = (time.monotonic(), state)
         if time.monotonic() >= self._registry_cooldown_until:
-            self._registry_backoff = 60.0
+            self._registry_backoff = REGISTRY_INITIAL_BACKOFF
             self._registry_status = ""
         return state
 
@@ -790,11 +804,11 @@ class DockerTUI(App):
 
     def _log_registry_warning(self, message: str) -> None:
         now = time.monotonic()
-        if now - self._registry_notice_at >= 60:
+        if now - self._registry_notice_at >= REGISTRY_WARNING_INTERVAL:
             self._registry_notice_at = now
             self.push_log(message, GRUVBOX_YELLOW)
 
-    def _apply_update_status(self, results: dict, generation: int | None = None) -> None:
+    def _apply_update_status(self, results: dict[str, str], generation: int | None = None) -> None:
         self._check_in_flight = False
         if (generation is not None and generation != self._scan_generation) or self._quitting:
             return
@@ -844,7 +858,7 @@ class DockerTUI(App):
                 self.call_from_thread(self._apply_stats, snapshot, generation)
 
     @staticmethod
-    def _read_stats_sample(container) -> dict:
+    def _read_stats_sample(container: Any) -> dict[str, Any]:
         stream = container.stats(stream=True, decode=True)
         try:
             sample = next(iter(stream))
@@ -857,7 +871,7 @@ class DockerTUI(App):
         return sample
 
     @staticmethod
-    def _compute_cpu(sample: dict):
+    def _compute_cpu(sample: dict[str, Any]) -> float:
         cpu_stats = sample.get("cpu_stats") or {}
         precpu_stats = sample.get("precpu_stats") or {}
         cpu_delta = (
@@ -873,7 +887,7 @@ class DockerTUI(App):
         return (cpu_delta / system_delta) * online * 100.0
 
     @staticmethod
-    def _compute_mem(sample: dict):
+    def _compute_mem(sample: dict[str, Any]) -> float | None:
         memory = sample.get("memory_stats") or {}
         usage = memory.get("usage")
         limit = memory.get("limit")
@@ -938,7 +952,7 @@ class DockerTUI(App):
     def _pct_color(value: float | None) -> str:
         if value is None:
             return GRUVBOX_GRAY
-        if value >= 80:
+        if value >= HIGH_RESOURCE_THRESHOLD:
             return GRUVBOX_RED
         if value >= 50:
             return GRUVBOX_YELLOW
@@ -1501,7 +1515,7 @@ class DockerTUI(App):
         if self._selected_id in self._container_by_key:
             self._update_details(self._selected_id)
 
-    def _do_update(self, container) -> bool:
+    def _do_update(self, container: Any) -> bool:
         cid = container.id
         name = self._name_of(container)
         compose_context = self._compose_context(container.attrs)
@@ -1541,7 +1555,7 @@ class DockerTUI(App):
 
             self._publish_update_stage(name, "stopping")
             self.push_log("Stopping container\u2026", GRUVBOX_ORANGE)
-            container.stop(timeout=15)
+            container.stop(timeout=CONTAINER_STOP_TIMEOUT)
             self._publish_update_stage(name, "removing")
             self.push_log("Removing container\u2026", GRUVBOX_ORANGE)
             container.remove()
@@ -1594,7 +1608,7 @@ class DockerTUI(App):
         finally:
             self._updating.discard(cid)
 
-    def _do_compose_update(self, container, context: dict) -> bool:
+    def _do_compose_update(self, container: Any, context: dict[str, Any]) -> bool:
         name = self._name_of(container)
         project = context["project"]
         compose = shutil.which("docker")
@@ -1612,7 +1626,7 @@ class DockerTUI(App):
             self._run_compose_command(command + ["pull"], context["workdir"])
             self._publish_update_stage(name, "recreating")
             self.push_log("Running docker compose up -d…", GRUVBOX_ORANGE)
-            self._run_compose_command(command + ["up", "-d"], context["workdir"])
+            self._run_compose_command(command + ["up", "--force-recreate", "-d"], context["workdir"])
             self.push_log("Pruning unused images…", GRUVBOX_ORANGE)
             subprocess.run(
                 [compose, "image", "prune", "-f"],
@@ -1640,7 +1654,7 @@ class DockerTUI(App):
     def _run_compose_command(command: list[str], workdir: str) -> None:
         subprocess.run(command, cwd=workdir, check=True, capture_output=True, text=True)
 
-    def _build_run_kwargs(self, attrs: dict) -> tuple[dict, dict]:
+    def _build_run_kwargs(self, attrs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, list[str]]]:
         config = attrs.get("Config") or {}
         host = attrs.get("HostConfig") or {}
         net_settings = attrs.get("NetworkSettings") or {}
@@ -1766,7 +1780,8 @@ class DockerTUI(App):
         return unsupported
 
     @staticmethod
-    def _parse_env(env_list) -> dict:
+    def _parse_env(env_list: list[str] | None) -> dict[str, str]:
+        """Convert Docker's ``KEY=value`` environment list to a mapping."""
         result = {}
         for item in env_list or []:
             if "=" in item:
@@ -1775,7 +1790,8 @@ class DockerTUI(App):
         return result
 
     @staticmethod
-    def _parse_ports(bindings) -> dict:
+    def _parse_ports(bindings: dict[str, list[dict[str, str]]] | None) -> dict[str, Any]:
+        """Convert Docker port bindings to Docker SDK ``ports`` arguments."""
         result = {}
         for container_port, rules in (bindings or {}).items():
             parsed = []
@@ -1791,7 +1807,8 @@ class DockerTUI(App):
         return result
 
     @staticmethod
-    def _parse_binds(binds) -> dict:
+    def _parse_binds(binds: list[str] | None) -> dict[str, dict[str, str]]:
+        """Convert legacy ``HostConfig.Binds`` strings to volume mappings."""
         result = {}
         for spec in binds or []:
             parts = spec.split(":")
@@ -1807,7 +1824,8 @@ class DockerTUI(App):
         return result
 
     @staticmethod
-    def _parse_mounts(mounts) -> dict:
+    def _parse_mounts(mounts: list[dict[str, Any]] | None) -> dict[str, dict[str, str]]:
+        """Convert Docker mount metadata to Docker SDK volume mappings."""
         result = {}
         for mount in mounts or []:
             source = mount.get("Name") or mount.get("Source")
